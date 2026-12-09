@@ -2,7 +2,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
@@ -25,22 +25,34 @@ st.markdown("""
 <style>
     .main-banner {
         background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
-        padding: 1.5rem 2rem;
+        padding: 1.4rem 1.8rem;
         border-radius: 12px;
         color: white;
-        margin-bottom: 1.2rem;
+        margin-bottom: 1rem;
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
     }
     .main-banner h1 {
         margin: 0;
-        font-size: 1.85rem;
+        font-size: 1.75rem;
         font-weight: 700;
         letter-spacing: 0.5px;
     }
     .main-banner p {
         margin: 0.4rem 0 0 0;
         color: #cbd5e1;
+        font-size: 0.92rem;
+    }
+    .date-badge-bar {
+        background-color: #eff6ff;
+        border: 1px solid #bfdbfe;
+        border-left: 5px solid #2563eb;
+        padding: 10px 16px;
+        border-radius: 8px;
+        color: #1e3a8a;
         font-size: 0.95rem;
+        font-weight: 600;
+        margin-bottom: 1rem;
+        line-height: 1.6;
     }
     div[data-testid="stMetric"] {
         background-color: #f8fafc;
@@ -59,7 +71,7 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 
-# 安全讀取雲端 Secrets（本機無 secrets.toml 時自動跳過）
+# 安全讀取雲端 Secrets
 try:
     default_gemini_key = st.secrets.get("GEMINI_API_KEY", "")
 except Exception:
@@ -127,6 +139,15 @@ def safe_float(val) -> float:
         return 0.0
 
 
+def parse_roc_date(roc_str: str) -> str:
+    """將民國年字串（如 1151209）轉為西元格式 2026-12-09"""
+    s = str(roc_str).strip().replace("/", "").replace("-", "")
+    if len(s) == 7 and s.isdigit():
+        year = int(s[:3]) + 1911
+        return f"{year}-{s[3:5]}-{s[5:7]}"
+    return s
+
+
 # --- 大盤走勢模組：抓取台股加權指數 (TAIEX) 近 60 日走向 ---
 def fetch_taiex_trend(token: str = "") -> pd.DataFrame:
     start_date = (datetime.now() - timedelta(days=110)).strftime("%Y-%m-%d")
@@ -183,13 +204,17 @@ def fetch_global_tech_news(keywords_str: str, per_kw: int = 3) -> list:
 
 
 # --- 第一階段：抓取台股上市與上櫃全市場行情 ---
-def fetch_twse_list(min_p: float, min_lots: int, min_gain_pct: float) -> list:
+def fetch_twse_list(min_p: float, min_lots: int, min_gain_pct: float) -> tuple[list, str]:
     url = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
     resp = requests.get(url, timeout=12, verify=False)
     resp.raise_for_status()
     results = []
+    market_date = ""
 
     for row in resp.json():
+        if not market_date and row.get("Date"):
+            market_date = parse_roc_date(row.get("Date"))
+
         code = row.get("Code", "").strip()
         name = row.get("Name", "").strip()
         if len(code) != 4 or code.startswith("00") or not code.isdigit():
@@ -217,16 +242,20 @@ def fetch_twse_list(min_p: float, min_lots: int, min_gain_pct: float) -> list:
                 "pct_change": pct_change,
                 "volume": vol_lots
             })
-    return results
+    return results, market_date
 
 
-def fetch_tpex_list(min_p: float, min_lots: int, min_gain_pct: float) -> list:
+def fetch_tpex_list(min_p: float, min_lots: int, min_gain_pct: float) -> tuple[list, str]:
     url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
     resp = requests.get(url, timeout=12, verify=False)
     resp.raise_for_status()
     results = []
+    market_date = ""
 
     for row in resp.json():
+        if not market_date and row.get("Date"):
+            market_date = parse_roc_date(row.get("Date"))
+
         code = row.get("SecuritiesCompanyCode", "").strip()
         name = row.get("CompanyName", "").strip()
         if len(code) != 4 or code.startswith("00") or not code.isdigit():
@@ -254,7 +283,7 @@ def fetch_tpex_list(min_p: float, min_lots: int, min_gain_pct: float) -> list:
                 "pct_change": pct_change,
                 "volume": vol_lots
             })
-    return results
+    return results, market_date
 
 
 # --- 籌碼模組：抓取台股三大法人買賣超 ---
@@ -273,7 +302,7 @@ def fetch_tw_institutional(stock_id: str, token: str = "") -> dict:
         resp = requests.get(url, params=params, timeout=5)
         data = resp.json().get("data", [])
         if not data:
-            return {"外資(張)": 0, "投信(張)": 0, "三大法人合計(張)": 0, "籌碼狀態": "無籌碼資料"}
+            return {"外資(張)": 0, "投信(張)": 0, "三大法人合計(張)": 0, "籌碼狀態": "無籌碼資料", "籌碼日期": "無資料"}
 
         df = pd.DataFrame(data)
         df["net_lots"] = (df["buy"] - df["sell"]) / 1000.0
@@ -282,7 +311,7 @@ def fetch_tw_institutional(stock_id: str, token: str = "") -> dict:
         foreign_col = "Foreign_Investor" if "Foreign_Investor" in pivot.columns else None
         trust_col = "Investment_Trust" if "Investment_Trust" in pivot.columns else None
 
-        latest_date = pivot.index[-1]
+        latest_date = str(pivot.index[-1])
         foreign_latest = int(round(pivot.loc[latest_date, foreign_col])) if foreign_col else 0
         trust_latest = int(round(pivot.loc[latest_date, trust_col])) if trust_col else 0
         total_latest = int(round(pivot.loc[latest_date].sum()))
@@ -305,15 +334,16 @@ def fetch_tw_institutional(stock_id: str, token: str = "") -> dict:
         elif total_latest < 0:
             tags.append("法人調節")
 
-        chip_summary = f"{' / '.join(tags)} ({latest_date[5:]})" if tags else "籌碼中性"
+        chip_summary = " / ".join(tags) if tags else "籌碼中性"
         return {
             "外資(張)": foreign_latest,
             "投信(張)": trust_latest,
             "三大法人合計(張)": total_latest,
-            "籌碼狀態": chip_summary
+            "籌碼狀態": chip_summary,
+            "籌碼日期": latest_date
         }
     except Exception:
-        return {"外資(張)": 0, "投信(張)": 0, "三大法人合計(張)": 0, "籌碼狀態": "籌碼查詢逾時"}
+        return {"外資(張)": 0, "投信(張)": 0, "三大法人合計(張)": 0, "籌碼狀態": "查詢逾時", "籌碼日期": "逾時"}
 
 
 # --- 個股雙語新聞模組 ---
@@ -370,6 +400,7 @@ def compute_tw_analysis(row: dict, token: str = "") -> dict | None:
 
         close_s = hist["close_f"]
         vol_s = hist["Trading_Volume"].astype(float)
+        price_date = str(hist["date"].iloc[-1])
     except Exception:
         return None
 
@@ -420,15 +451,18 @@ def compute_tw_analysis(row: dict, token: str = "") -> dict | None:
     inst_data = fetch_tw_institutional(row["raw_code"], token)
     news_summary = fetch_bilingual_stock_news(row["raw_code"], row["name"])
 
-    # 整理近 60 日畫圖專用資料
     chart_df = hist.tail(60).set_index("date")[["close_f", "MA5", "MA20", "vol_lots"]].rename(
         columns={"close_f": "收盤價", "MA5": "週線(MA5)", "MA20": "月線(MA20)", "vol_lots": "成交量(張)"}
     )
+
+    short_p_date = price_date[5:] if len(price_date) >= 10 else price_date
+    short_c_date = inst_data["籌碼日期"][5:] if len(inst_data["籌碼日期"]) >= 10 else inst_data["籌碼日期"]
 
     return {
         "代號": row["raw_code"],
         "市場": row["market_type"],
         "名稱": row["name"],
+        "資料日期(價/籌)": f"{short_p_date} / {short_c_date}",
         "收盤價": curr_close,
         "漲幅(%)": row["pct_change"],
         "成交量(張)": row["volume"],
@@ -443,6 +477,8 @@ def compute_tw_analysis(row: dict, token: str = "") -> dict | None:
         "MACD狀態": macd_signal,
         "RSI(14)": rsi14,
         "台外媒新聞標題": news_summary,
+        "_price_date": price_date,
+        "_chip_date": inst_data["籌碼日期"],
         "_chart_df": chart_df
     }
 
@@ -459,13 +495,26 @@ if run_btn:
 
         try:
             raw_candidates = []
+            market_dates = []
             if "上市 + 上櫃" in market_scope:
-                raw_candidates.extend(fetch_twse_list(min_price, min_vol, min_pct))
-                raw_candidates.extend(fetch_tpex_list(min_price, min_vol, min_pct))
+                twse_list, d1 = fetch_twse_list(min_price, min_vol, min_pct)
+                tpex_list, d2 = fetch_tpex_list(min_price, min_vol, min_pct)
+                raw_candidates.extend(twse_list)
+                raw_candidates.extend(tpex_list)
+                if d1:
+                    market_dates.append(d1)
+                if d2:
+                    market_dates.append(d2)
             elif "僅台股上市" in market_scope:
-                raw_candidates.extend(fetch_twse_list(min_price, min_vol, min_pct))
+                twse_list, d1 = fetch_twse_list(min_price, min_vol, min_pct)
+                raw_candidates.extend(twse_list)
+                if d1:
+                    market_dates.append(d1)
             else:
-                raw_candidates.extend(fetch_tpex_list(min_price, min_vol, min_pct))
+                tpex_list, d2 = fetch_tpex_list(min_price, min_vol, min_pct)
+                raw_candidates.extend(tpex_list)
+                if d2:
+                    market_dates.append(d2)
         except Exception as e:
             st.error(f"台股行情抓取失敗：{e}")
             st.stop()
@@ -478,7 +527,6 @@ if run_btn:
         by=["pct_change", "volume"], ascending=[False, False]
     ).head(pre_pool_size)
 
-    # 平行計算個股技術面與籌碼
     enriched_rows = []
     progress_bar = st.progress(0, text="⏳ 正在平行計算候選股三大法人籌碼與技術指標...")
     tasks = [r.to_dict() for _, r in pool_df.iterrows()]
@@ -510,7 +558,26 @@ if run_btn:
 
     final_raw = enriched_rows[:final_top_n]
     chart_map = {f"{item['代號']} {item['名稱']}": item["_chart_df"] for item in final_raw}
-    final_df = pd.DataFrame([{k: v for k, v in item.items() if k != "_chart_df"} for item in final_raw])
+
+    # 彙整最新資料基準日（台灣時間 UTC+8）
+    tw_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    latest_price_date = max([item["_price_date"] for item in final_raw] + market_dates) if (final_raw or market_dates) else "最新交易日"
+    valid_chip_dates = [item["_chip_date"] for item in final_raw if len(item["_chip_date"]) == 10]
+    latest_chip_date = max(valid_chip_dates) if valid_chip_dates else "待更新"
+
+    final_df = pd.DataFrame([
+        {k: v for k, v in item.items() if not k.startswith("_")}
+        for item in final_raw
+    ])
+
+    # --- 視覺區塊 0：資料基準日狀態列（手機一眼確認時效） ---
+    st.markdown(f"""
+    <div class="date-badge-bar">
+        🕒 查詢時間（台灣）：<b>{tw_now}</b> &nbsp;｜&nbsp;
+        📅 收盤價量基準日：<b>{latest_price_date}</b> &nbsp;｜&nbsp;
+        🏦 三大法人籌碼基準日：<b>{latest_chip_date}</b>
+    </div>
+    """, unsafe_allow_html=True)
 
     # --- 視覺區塊 1：市場總覽 KPI 卡片 ---
     k1, k2, k3, k4 = st.columns(4)
@@ -518,9 +585,10 @@ if run_btn:
         latest_idx = taiex_df["加權指數"].iloc[-1]
         prev_idx = taiex_df["加權指數"].iloc[-2]
         diff_idx = round(latest_idx - prev_idx, 2)
-        k1.metric("🇹🇼 加權指數 (TAIEX)", f"{latest_idx:,.2f}", f"{diff_idx:+.2f} 點")
+        taiex_date = str(taiex_df.index[-1])
+        k1.metric(f"🇹🇼 加權指數 ({taiex_date[5:]})", f"{latest_idx:,.2f}", f"{diff_idx:+.2f} 點")
     else:
-        k1.metric("🇹🇼 加權指數 (TAIEX)", "已連線", "即時掃描完成")
+        k1.metric("🇹🇼 加權指數 (TAIEX)", "已連線", f"基準日 {latest_price_date[5:]}")
 
     k2.metric("📊 價量初篩命中", f"{len(raw_candidates)} 檔", f"取前 {len(pool_df)} 檔深算")
     k3.metric("🎯 雙濾網精選池", f"{len(final_df)} 檔", "籌碼＋月線全過關")
@@ -529,14 +597,14 @@ if run_btn:
     k4.metric(
         "🏦 法人買超王",
         f"{top_chip_row['代號']} {top_chip_row['名稱']}",
-        f"+{top_chip_row['三大法人合計(張)']:,} 張"
+        f"+{top_chip_row['三大法人合計(張)']:,} 張 ({latest_chip_date[5:]})"
     )
 
     # --- 視覺區塊 2：大盤 60 日走向圖 ＋ 國外情報雙欄並排 ---
     col_market, col_news = st.columns([1.15, 1])
     with col_market:
         with st.container(border=True):
-            st.subheader("📉 台股加權指數近 60 日走向（含月線 MA20）")
+            st.subheader(f"📉 台股加權指數近 60 日走向（截至 {latest_price_date}）")
             if not taiex_df.empty:
                 st.line_chart(taiex_df, height=260, use_container_width=True)
             else:
@@ -552,7 +620,7 @@ if run_btn:
             else:
                 st.write("暫無抓到最新英文新聞，將以台股自身籌碼與技術面進行分析。")
 
-    # --- 視覺區塊 3：精選候選股總表（美化欄位格式） ---
+    # --- 視覺區塊 3：精選候選股總表 ---
     with st.container(border=True):
         st.subheader(f"✅ 通過台股籌碼＋技術雙重過濾精選總表（共 {len(final_df)} 檔）")
         st.dataframe(
@@ -570,7 +638,7 @@ if run_btn:
             }
         )
 
-    # --- 視覺區塊 4：個股 60 日均線走向 ＋ 20 日成交量圖表（分頁切換） ---
+    # --- 視覺區塊 4：個股 60 日均線走向 ＋ 20 日成交量圖表 ---
     with st.container(border=True):
         st.subheader("📈 精選個股技術走向圖（點擊分頁切換查看各股均線與量能）")
         stock_tabs = st.tabs(list(chart_map.keys()))
@@ -578,9 +646,9 @@ if run_btn:
             with tab:
                 row_info = final_df[final_df["代號"] == label.split()[0]].iloc[0]
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("最新收盤價", f"{row_info['收盤價']} 元", f"{row_info['漲幅(%)']:+.2f}%")
-                m2.metric("外資買賣超", f"{row_info['外資(張)']:+,} 張")
-                m3.metric("投信買賣超", f"{row_info['投信(張)']:+,} 張")
+                m1.metric(f"收盤價 ({row_info['資料日期(價/籌)'].split('/')[0].strip()})", f"{row_info['收盤價']} 元", f"{row_info['漲幅(%)']:+.2f}%")
+                m2.metric(f"外資 ({row_info['資料日期(價/籌)'].split('/')[1].strip()})", f"{row_info['外資(張)']:+,} 張")
+                m3.metric(f"投信 ({row_info['資料日期(價/籌)'].split('/')[1].strip()})", f"{row_info['投信(張)']:+,} 張")
                 m4.metric("均線與MACD", row_info["均線型態"], row_info["MACD狀態"])
 
                 c_left, c_right = st.columns([1.4, 1])
@@ -591,12 +659,14 @@ if run_btn:
                     st.caption("📊 近 20 個交易日成交量變化（張）")
                     st.bar_chart(c_df[["成交量(張)"]].tail(20), height=250, use_container_width=True)
 
-    # --- 視覺區塊 5：AI 跨市場供應鏈連動推演報告（串流＋斷線自動重試） ---
+    # --- 視覺區塊 5：AI 跨市場供應鏈連動推演報告 ---
     global_news_block = "\n".join(global_news_list) if global_news_list else "無額外國外新聞"
     client = genai.Client(api_key=api_key)
 
     prompt = f"""
-    你是精通「美股供應鏈映射」與「台股籌碼技術分析」的研究員。請比對【國外一手英文新聞】與【台股強勢候選股】，依策略【{risk_style}】挑出最值得關注的 2～3 檔推薦標的。
+    你是精通「美股供應鏈映射」與「台股籌碼技術分析」的研究員。
+    目前台股數據基準日為【價量：{latest_price_date}、三大法人籌碼：{latest_chip_date}】。
+    請比對【國外一手英文新聞】與【台股強勢候選股】，依策略【{risk_style}】挑出最值得關注的 2～3 檔推薦標的。
 
     【國外一手英文新聞】：
     {global_news_block}
